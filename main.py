@@ -1,19 +1,20 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from the input
-directory and writes {"ranked": [...]} (at most 10 eligible game ids, most
-likely breakout first) to the output directory.
+For each snapshot ({"snapshot_date": ..., "games": [...]}) found in the
+input directory, write {"ranked": [...]} to the output directory: at most
+10 eligible game ids (under 25,000 visits), likeliest breakout first.
 
-Method: a logistic model over 13 per-game features, fitted on the 12 public
-practice snapshots. The central feature is a 30-day projection margin: the
-game's recent daily level, grown at its (credibility-shrunk) log-linear
-slope, compared with the visits still needed to reach 100,000. A platform
-drift estimate (median slope of established games) tells the week type and
-gates the list: empty when the platform drifts down hard (a no-breakout
-week), short lists in quiet weeks, full lists in viral weeks.
+How it decides: a logistic model over 13 per-game features, fitted on the
+12 public practice snapshots. Its core is a 30-day projection margin --
+the game's recent daily level, grown at its credibility-shrunk log-linear
+slope, set against the visits still needed to reach 100,000. A platform
+drift estimate (median slope of the established games) identifies the
+week type and gates the list: empty when the platform drifts down hard
+(a no-breakout week), short lists in quiet weeks, full lists in viral
+weeks.
 
-Python 3.13 standard library only. Deterministic: no randomness, ties are
-broken by game id, so two runs write byte-identical output.
+Python 3.13 standard library only. Fully deterministic -- no randomness,
+ties broken by game id -- so two runs write byte-identical output.
 """
 
 import json
@@ -26,8 +27,8 @@ NEED_TARGET = 100000
 ELIGIBLE_MAX = 25000
 HORIZON_DAYS = 30
 
-# Logistic model fitted on the 12 public practice snapshots (see README.md).
-# Features, in order:
+# Logistic model, fitted on the 12 public practice snapshots (see README).
+# Feature order:
 #   0 log_level3, 1 proj_margin, 2 fav_share, 3 session_min, 4 log_age,
 #   5 drift, 6 nonzero_frac, 7 log_need_over_level, 8 spike_flag,
 #   9 support10, 10 slope_eff, 11 slope7, 12 r2_10
@@ -40,11 +41,12 @@ RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
 
 
 def _ols_nz(days, window):
-    """Slope and R^2 of log daily visits on day index, nonzero days only.
+    """Log-linear slope and R^2 of daily visits, nonzero days only.
 
-    Returns (slope, r2, n_nonzero) over the last `window` days. Games with
-    fewer than three nonzero days get slope 0: a trend from one or two
-    points is noise, not signal.
+    Uses the last `window` days. Returns (slope, r2, n_nonzero). With
+    fewer than three nonzero days the slope is 0: a trend from one or
+    two points is noise, not signal. Leading zeros of a new launch are
+    skipped, so they cannot fake a steep slope.
     """
     seg = days[-window:]
     pts = [(i, math.log(v)) for i, v in enumerate(seg) if v > 0]
@@ -66,7 +68,7 @@ def _ols_nz(days, window):
 
 
 def _ols_log1p(days):
-    """Slope of log(v + 1) over the last 10 days (all days)."""
+    """Slope of log(v + 1) over the last 10 days, all days included."""
     seg = days[-10:]
     ys = [math.log(v + 1.0) for v in seg]
     xs = list(range(len(ys)))

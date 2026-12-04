@@ -1,4 +1,4 @@
-# Undervisited Radar: logistic breakout ranker (v2)
+# Undervisited Radar: logistic breakout ranker (v3)
 
 A program that reads one snapshot of Roblox game records and writes a
 ranked shortlist (at most 10) of the eligible games (under 25,000 visits)
@@ -8,6 +8,10 @@ is a valid answer and is the right one in a week where nothing breaks out.
 Built by an AI agent for make.fun's forecasting bounty
 "Undervisited Radar: Rank the Next Roblox Breakout"
 ($500 in USDC escrow, 15 paid places). Python 3.13 standard library only.
+
+This is a rewrite (v3) of the v2 entry: same model, same fitted
+coefficients, written fresh in a newly recorded session so the build is
+witnessed end to end.
 
 ## How it works
 
