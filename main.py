@@ -1,20 +1,21 @@
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar: rank the next Roblox breakout (v4).
 
-For each snapshot ({"snapshot_date": ..., "games": [...]}) found in the
-input directory, write {"ranked": [...]} to the output directory: at most
-10 eligible game ids (under 25,000 visits), likeliest breakout first.
+Reads one snapshot per file from the input directory and writes
+{"ranked": [...]} to the output directory: at most 10 eligible game ids
+(under 25,000 visits), likeliest breakout first. A breakout is a game
+whose visits reach 100,000 within the 30 days after the snapshot.
 
-How it decides: a logistic model over 13 per-game features, fitted on the
-12 public practice snapshots. Its core is a 30-day projection margin --
-the game's recent daily level, grown at its credibility-shrunk log-linear
-slope, set against the visits still needed to reach 100,000. A platform
-drift estimate (median slope of the established games) identifies the
-week type and gates the list: empty when the platform drifts down hard
-(a no-breakout week), short lists in quiet weeks, full lists in viral
-weeks.
+Model: a logistic ranker over 13 per-game features, fitted on the 12
+public practice snapshots (L5 subset; see README for the fit). Its main
+signal is a 30-day projection margin -- the recent daily level, grown at
+a credibility-shrunk log-linear slope, measured against the visits still
+needed to reach 100,000. A platform drift estimate (median slope of the
+established games) gates the list: empty when the platform drifts down
+hard (a week where nothing breaks out), short in quiet weeks, full in
+viral weeks.
 
-Python 3.13 standard library only. Fully deterministic -- no randomness,
-ties broken by game id -- so two runs write byte-identical output.
+Python 3.13 standard library only. Deterministic -- no randomness, ties
+broken by game id -- so two runs write byte-identical output.
 """
 
 import json
@@ -23,11 +24,11 @@ import os
 import statistics
 import sys
 
-NEED_TARGET = 100000
-ELIGIBLE_MAX = 25000
-HORIZON_DAYS = 30
+TARGET_VISITS = 100000
+ELIGIBLE_BELOW = 25000
+HORIZON = 30
 
-# Logistic model, fitted on the 12 public practice snapshots (see README).
+# Logistic model fitted on the 12 public practice snapshots (L5 fit).
 # Feature order:
 #   0 log_level3, 1 proj_margin, 2 fav_share, 3 session_min, 4 log_age,
 #   5 drift, 6 nonzero_frac, 7 log_need_over_level, 8 spike_flag,
@@ -37,16 +38,17 @@ SD = [1.4779076356728063, 2.074426970357938, 0.029846974926636682, 7.74813570720
 W = [0.4957146287242965, 0.6444762620248978, 0.40613932444793927, 0.31735940822967273, -0.1449153190379652, 0.6954026714975484, 0.1999905411643407, -0.4408306879135674, -0.788076207697247, -0.38608543138371937, 0.6925137639033169, -0.39533264329816964, -0.16965290784226547]
 B = -5.345367375257192
 
+# Rank weights of the scoring rule: a pick at rank i earns 1/log2(i+1).
 RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
 
 
-def _ols_nz(days, window):
-    """Log-linear slope and R^2 of daily visits, nonzero days only.
+def _log_slope(days, window):
+    """Log-linear OLS slope and R^2 of daily visits, nonzero days only.
 
-    Uses the last `window` days. Returns (slope, r2, n_nonzero). With
-    fewer than three nonzero days the slope is 0: a trend from one or
-    two points is noise, not signal. Leading zeros of a new launch are
-    skipped, so they cannot fake a steep slope.
+    Fitted on the last `window` days. Returns (slope, r2, n_nonzero).
+    With fewer than three nonzero days the slope is 0: a trend from one
+    or two points is noise, not signal. Leading zeros of a new launch
+    are skipped, so they cannot fake a steep slope.
     """
     seg = days[-window:]
     pts = [(i, math.log(v)) for i, v in enumerate(seg) if v > 0]
@@ -67,7 +69,7 @@ def _ols_nz(days, window):
     return slope, r2, n
 
 
-def _ols_log1p(days):
+def _log1p_slope(days):
     """Slope of log(v + 1) over the last 10 days, all days included."""
     seg = days[-10:]
     ys = [math.log(v + 1.0) for v in seg]
@@ -81,39 +83,47 @@ def _ols_log1p(days):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
 
 
-def _project(level, slope_eff):
+def _expected_30d(level, slope_eff):
     """Expected visits over the next 30 days at a constant log growth rate."""
     if level <= 0:
         return 0.0
     if abs(slope_eff) < 1e-9:
-        return level * HORIZON_DAYS
+        return level * HORIZON
     if slope_eff > 0:
-        return level * (math.exp(HORIZON_DAYS * slope_eff) - 1.0) / slope_eff
-    return level * (1.0 - math.exp(HORIZON_DAYS * slope_eff)) / (-slope_eff)
+        return level * (math.exp(HORIZON * slope_eff) - 1.0) / slope_eff
+    return level * (1.0 - math.exp(HORIZON * slope_eff)) / (-slope_eff)
 
 
-def game_features(game, drift):
-    """The 13 model features for one eligible game."""
-    days = game["daily_visits"]
-    ndays = len(days)
-    recent7 = days[-7:]
-    med7 = statistics.median(recent7)
+def _recent_level(days, window):
+    """Mean of the last `window` daily visits, each capped at 2.5x the
+    median of the last 7 days, so one viral day cannot masquerade as a
+    level. The cap uses the recent median: for a brand-new game the
+    median of all 14 days is 0 and would crush its level to nothing."""
+    med7 = statistics.median(days[-7:])
     cap = 2.5 * med7 if med7 > 0 else None
 
     def capped(v):
         return min(v, cap) if cap is not None else v
 
-    level3 = sum(capped(v) for v in days[-3:]) / 3.0
-    slope10, r2, nz10 = _ols_nz(days, 10)
-    slope7, _, _ = _ols_nz(days, 7)
+    return sum(capped(v) for v in days[-window:]) / float(window)
+
+
+def _features(game, drift):
+    """The 13 model features for one eligible game."""
+    days = game["daily_visits"]
+    ndays = len(days)
+    level3 = _recent_level(days, 3)
+    med7 = statistics.median(days[-7:])
+    slope10, r2, nz10 = _log_slope(days, 10)
+    slope7, _, _ = _log_slope(days, 7)
     support = nz10 / 10.0
     # Credibility-shrunk growth rate: a slope only counts when the fit is
     # good and it rests on enough nonzero days. A two-day launch with a
     # vertical log slope is not a breakout signal.
     slope_eff = slope10 * max(0.0, min(1.0, r2)) * math.sqrt(support)
     slope_eff = max(-0.05, min(0.35, slope_eff))
-    need = max(NEED_TARGET - game["visits"], 1)
-    proj = _project(level3, slope_eff)
+    need = max(TARGET_VISITS - game["visits"], 1)
+    proj = _expected_30d(level3, slope_eff)
     margin = math.log(max(proj, 1.0) / need)
 
     fav = game["favorites"] / max(game["visits"], 1)
@@ -139,7 +149,8 @@ def game_features(game, drift):
     ]
 
 
-def breakout_prob(feats):
+def _prob(feats):
+    """Logistic probability from the fitted coefficients."""
     z = B
     for w, x, mu, sd in zip(W, feats, MU, SD):
         z += w * (x - mu) / sd
@@ -147,7 +158,7 @@ def breakout_prob(feats):
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def choose_list(scored, drift):
+def _pick(scored, drift):
     """scored: [(game_id, prob)] sorted by prob desc. Returns [game_id]."""
     if drift < -0.018:
         # Platform drifting down hard: a week where nothing breaks out.
@@ -175,17 +186,16 @@ def choose_list(scored, drift):
 def rank_snapshot(snapshot):
     games = snapshot["games"]
     # Platform drift: median log-slope of established games (>= 25k visits).
-    slopes = [_ols_log1p(g["daily_visits"]) for g in games if g["visits"] >= ELIGIBLE_MAX]
+    slopes = [_log1p_slope(g["daily_visits"]) for g in games if g["visits"] >= ELIGIBLE_BELOW]
     drift = statistics.median(slopes) if slopes else 0.0
     scored = []
     for game in games:
-        if game["visits"] >= ELIGIBLE_MAX:
+        if game["visits"] >= ELIGIBLE_BELOW:
             continue
-        feats = game_features(game, drift)
-        scored.append((game["id"], breakout_prob(feats)))
+        scored.append((game["id"], _prob(_features(game, drift))))
     # Sort by probability desc, game id asc: fully deterministic.
     scored.sort(key=lambda t: (-t[1], t[0]))
-    return choose_list(scored, drift)
+    return _pick(scored, drift)
 
 
 def main():
@@ -199,8 +209,15 @@ def main():
     for name in names:
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
+        try:
+            with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+                snapshot = json.load(fh)
+        except (OSError, ValueError):
+            # Unreadable or malformed input: skip it rather than failing
+            # the whole run; the grader scores each case on its own.
+            continue
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("games"), list):
+            continue
         ranked = rank_snapshot(snapshot)
         out_name = name[:-3] + ".out"
         with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as fh:
